@@ -1597,18 +1597,32 @@
           if (!user || user.userId === 'test-user') return;
           try {
             const orders = await getMyOrders(user.userId);
-            const pendingOrder = orders.find(o => { if (o.status !== '待處理') return false; return (Date.now() - new Date(o.date).getTime()) < 30*60*1000; });
+            // 後端每種商品仍各存一列，前端需依訂單編號加總，才會顯示正確匯款總額。
+            const orderGroups = new Map();
+            orders.forEach(o => {
+              const id = String(o.orderId || '');
+              if (!id) return;
+              if (!orderGroups.has(id)) orderGroups.set(id, { ...o, totalPrice: 0, statuses: [] });
+              const group = orderGroups.get(id);
+              group.totalPrice += Number(o.price) || 0;
+              group.statuses.push(o.status);
+            });
+            const groupedOrders = Array.from(orderGroups.values());
+            const pendingOrder = groupedOrders.find(o =>
+              o.statuses.some(s => s === '待處理' || s === 'Pending') &&
+              (Date.now() - new Date(o.date).getTime()) < 30*60*1000
+            );
             if (pendingOrder) {
               setCurrentOrderId(pendingOrder.orderId);
-              setCurrentOrderPrice(pendingOrder.price);
+              setCurrentOrderPrice(pendingOrder.totalPrice);
               setShowBankInfo(true);
               Swal.fire({ toast:true, position:'top-end', icon:'info', title:'您有一筆待付款訂單', text:'請儘速完成轉帳', showConfirmButton:false, timer:3000, background:'#2b1212', color:'#fff' });
             }
-            const completedOrders = orders.filter(o => o.status === '已發貨').map(o => o.orderId);
+            const completedOrders = groupedOrders.filter(o => o.statuses.length && o.statuses.every(s => s === '已發貨'));
             const lastKnownCount = parseInt(localStorage.getItem('game_equation_seen_count') || '0', 10);
             if (completedOrders.length > lastKnownCount) {
               setUnreadCount(completedOrders.length - lastKnownCount);
-              Swal.fire({ toast:true, position:'top-end', icon:'success', title:'寶物已送達！', text:'請至票券夾查收', showConfirmButton:false, timer:4000, background:'#2b1212', color:'#fff' });
+              Swal.fire({ toast:true, position:'top-end', icon:'success', title:'寶物已送達！', text:'請至「票券夾」查收整筆訂單', showConfirmButton:false, timer:4000, background:'#2b1212', color:'#fff' });
             }
           } catch(e) { console.error(e); }
         }, [user]);
@@ -1751,7 +1765,19 @@
           if (navigator.clipboard) { navigator.clipboard.writeText(text); Swal.fire({ toast:true, position:'top-end', icon:'success', title:'已複製', timer:1500, showConfirmButton:false, background:'#2b1212', color:'#fff' }); }
         };
 
-        const handleWalletReportPayment = (orderId, price) => { setCurrentOrderId(orderId); setCurrentOrderPrice(price); setShowWallet(false); setShowBankInfo(true); };
+        const handleWalletReportPayment = async (orderId) => {
+          try {
+            const allOrders = await getMyOrders(user.userId);
+            const relatedLines = allOrders.filter(o => String(o.orderId) === String(orderId));
+            const orderTotal = relatedLines.reduce((sum, o) => sum + (Number(o.price) || 0), 0);
+            setCurrentOrderId(orderId);
+            setCurrentOrderPrice(orderTotal);
+            setShowWallet(false);
+            setShowBankInfo(true);
+          } catch (e) {
+            Swal.fire({ icon:'error', title:'讀取訂單失敗', text:e.message, background:'#2b1212', color:'#fff' });
+          }
+        };
 
         const handleWalletCancelOrder = async (orderId) => {
           const r = await Swal.fire({ title:'取消訂單？', text:'確定要取消這筆尚未付款的訂單嗎？', icon:'warning', showCancelButton:true, confirmButtonText:'確定取消', cancelButtonText:'保留', background:'#2b1212', color:'#fff' });
@@ -1779,8 +1805,17 @@
           }
           setUnreadCount(0);
           getMyOrders(user.userId).then(orders => {
-            const count = orders.filter(o => o.status === '已發貨').length;
-            localStorage.setItem('game_equation_seen_count', count.toString());
+            const statusByOrder = new Map();
+            orders.forEach(o => {
+              const id = String(o.orderId || '');
+              if (!id) return;
+              if (!statusByOrder.has(id)) statusByOrder.set(id, []);
+              statusByOrder.get(id).push(o.status);
+            });
+            const completedIds = Array.from(statusByOrder.entries())
+              .filter(([, statuses]) => statuses.length && statuses.every(status => status === '已發貨'))
+              .map(([id]) => id);
+            localStorage.setItem('game_equation_seen_count', completedIds.length.toString());
           });
           setShowWallet(true);
         };
