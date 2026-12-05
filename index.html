@@ -816,7 +816,7 @@
                 + '<p style="margin-bottom:8px">單號：<b style="color:#fbbf24">' + orderId + '</b></p>'
                 + '<p>客戶：' + userName + '</p></div>',
             icon: 'question', showCancelButton: true, showDenyButton: true,
-            confirmButtonText: '🤖 自動推播', denyButtonText: '📋 手動複製', cancelButtonText: '取消',
+            confirmButtonText: '📨 LINE 官方帳號通知', denyButtonText: '📋 手動複製', cancelButtonText: '取消',
             confirmButtonColor: '#16a34a', denyButtonColor: '#1d4ed8',
             background: '#2b1212', color: '#fce7f3',
           });
@@ -839,6 +839,13 @@
                     };
                   }
                 });
+              } else if (pushMode === 'auto' && !result.pushed) {
+                Swal.fire({
+                  icon:'warning', title:'卡片已發出，但 LINE 通知失敗',
+                  text: result.notificationError || result.message,
+                  footer: '卡號已寫入訂單，不會重複扣庫存；可至訂單頁的「LINE 通知失敗」區重新推播。',
+                  background:'#2b1212', color:'#fce7f3'
+                });
               } else {
                 Swal.fire({ icon:'success', title:'發貨成功', text: result.message, background:'#2b1212', color:'#fce7f3' });
               }
@@ -848,6 +855,28 @@
             }
           } catch(e) {
             Swal.fire({ icon:'error', title:'發貨失敗', text: e.message, background:'#2b1212', color:'#fce7f3' });
+          }
+        };
+
+        const handleRetryLineNotification = async (item) => {
+          const confirm = await Swal.fire({
+            title: '重新發送 LINE 通知？',
+            text: '只會重新傳送這筆訂單已發出的卡號，不會再次扣除庫存。',
+            icon: 'question', showCancelButton: true,
+            confirmButtonText: '重新推播', cancelButtonText: '取消',
+            background: '#2b1212', color: '#fce7f3'
+          });
+          if (!confirm.isConfirmed) return;
+          try {
+            const result = await callAdminApi('retryLineNotification', { rowIndex: item.rowIndex });
+            if (result.success && result.pushed) {
+              Swal.fire({ icon:'success', title:'LINE 通知已補發', text:result.message, background:'#2b1212', color:'#fce7f3' });
+            } else {
+              Swal.fire({ icon:'warning', title:'補發仍未成功', text:result.notificationError || result.message, background:'#2b1212', color:'#fce7f3' });
+            }
+            refresh();
+          } catch (e) {
+            Swal.fire({ icon:'error', title:'補發失敗', text:e.message, background:'#2b1212', color:'#fce7f3' });
           }
         };
 
@@ -957,6 +986,20 @@
                       <span className="text-xs text-stone-500">共 {data.orders.length} 筆待處理</span>
                       <button onClick={handleClearExpired} className="px-3 py-1 bg-red-900/60 hover:bg-red-800 text-red-300 border border-red-700 rounded text-xs font-bold transition">🗑️ 清除逾期</button>
                     </div>
+                    {(data.notificationFailures || []).length > 0 && (
+                      <div className="border border-red-700/70 bg-red-950/30 rounded p-3 space-y-2">
+                        <p className="text-red-300 font-bold text-sm">⚠️ LINE 通知失敗（卡片已發出）</p>
+                        {data.notificationFailures.map((item, i) => (
+                          <div key={item.orderId || i} className="flex items-center justify-between gap-2 bg-black/30 rounded p-2">
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs text-wuxia-gold">{item.orderId}｜{item.userName}</p>
+                              <p className="text-[11px] text-red-300 break-words">{item.notificationStatus}</p>
+                            </div>
+                            <button onClick={() => handleRetryLineNotification(item)} className="shrink-0 bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold">重新推播</button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {data.orders.length === 0
                       ? <p className="text-center text-stone-500 py-6">目前沒有待處理訂單。</p>
                       : data.orders.map((ord, i) => (
