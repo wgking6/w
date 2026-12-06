@@ -147,6 +147,28 @@
 
       // 非機密常數
       const LIFF_URL_BASE = 'https://liff.line.me/';
+      // LIFF SDK 在每次頁面載入只初始化一次；共用 Promise 避免桌機使用者快速點登入時重複 init。
+      let APP_LIFF_INIT_PROMISE = null;
+      let APP_LIFF_INIT_ID = '';
+      const ensureLiffInitialized = async (liffId) => {
+        if (!window.liff) throw new Error('LINE LIFF SDK 未載入，請重新整理或檢查網路。');
+        // 若另一個 React effect 正在 init，必須等待同一個 Promise；不能只看到 liff.id 已寫入就提早操作 SDK。
+        if (APP_LIFF_INIT_PROMISE && APP_LIFF_INIT_ID === liffId) {
+          await APP_LIFF_INIT_PROMISE;
+          return;
+        }
+        if (window.liff.id === liffId) return;
+        if (!APP_LIFF_INIT_PROMISE || APP_LIFF_INIT_ID !== liffId) {
+          APP_LIFF_INIT_ID = liffId;
+          APP_LIFF_INIT_PROMISE = window.liff.init({ liffId, withLoginOnExternalBrowser: false })
+            .catch(err => {
+              APP_LIFF_INIT_PROMISE = null;
+              APP_LIFF_INIT_ID = '';
+              throw err;
+            });
+        }
+        await APP_LIFF_INIT_PROMISE;
+      };
       const LOGO_URL = 'https://placehold.co/200x200/991b1b/fbbf24?text=Game';
       const BANK_INFO = { code: '822', name: '中國信託', account: '864540221080' };
       const SHARE_INFO = {
@@ -333,11 +355,13 @@
 
       const processCartOrderBackend = (user, paymentNote, cartItems) => {
         const items = cartItems.map(i => ({ productId: i.product.id, quantity: i.quantity, name: i.product.name, price: i.product.price }));
+        const idToken = (window.liff && window.liff.getIDToken) ? (window.liff.getIDToken() || '') : '';
+        if (!idToken) return Promise.reject(new Error('LINE 身分驗證資訊不存在，請重新登入後再下單。'));
         return new Promise((resolve, reject) => {
           if (isGAS) {
-            google.script.run.withSuccessHandler(resolve).withFailureHandler(e => reject(new Error(e.message || e))).processCartOrder(user, paymentNote, items);
+            google.script.run.withSuccessHandler(resolve).withFailureHandler(e => reject(new Error(e.message || e))).processCartOrder(user, paymentNote, items, idToken);
           } else {
-            fetch(getGasUrl(), { method:'POST', redirect:'follow', headers:{"Content-Type":"text/plain;charset=utf-8"}, body: JSON.stringify({action:'processCartOrder', user, paymentNote, cartItems: items}) })
+            fetch(getGasUrl(), { method:'POST', redirect:'follow', headers:{"Content-Type":"text/plain;charset=utf-8"}, body: JSON.stringify({action:'processCartOrder', user, paymentNote, cartItems: items, idToken}) })
               .then(async r => { const t = await r.text(); try { return JSON.parse(t); } catch(e) { throw new Error("伺服器回應異常"); } })
               .then(d => { if(d.success) resolve(d); else reject(new Error(d.message || 'Order failed')); }).catch(reject);
           }
@@ -454,7 +478,7 @@
                 <div className="flex flex-col">
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-xl text-transparent bg-clip-text bg-gradient-to-r from-wuxia-gold via-yellow-200 to-wuxia-gold tracking-wider">{t.appName}</span>
-                    <span className="text-[10px] bg-wuxia-gold/20 text-wuxia-gold border border-wuxia-gold/50 px-1 rounded font-mono">Ver 3.3</span>
+                    <span className="text-[10px] bg-wuxia-gold/20 text-wuxia-gold border border-wuxia-gold/50 px-1 rounded font-mono">Ver 3.4</span>
                   </div>
                   <span className="text-[10px] text-red-400 font-mono uppercase tracking-[0.2em]">{t.tagline}</span>
                 </div>
@@ -490,7 +514,7 @@
                     <img src={user.pictureUrl || 'https://picsum.photos/100/100'} alt={user.displayName} className="w-10 h-10 rounded-full border-2 border-wuxia-gold/70 shadow-md" />
                   </button>
                 ) : (
-                  <button onClick={onLogin} className="flex items-center gap-2 px-3 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white rounded font-bold text-xs transition shadow-[0_0_10px_rgba(6,199,85,0.4)]">
+                  <button onClick={onLogin} title="一般電腦瀏覽器會開啟 LINE Login 授權頁，登入後自動返回本網站" className="flex items-center gap-2 px-3 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white rounded font-bold text-xs transition shadow-[0_0_10px_rgba(6,199,85,0.4)]">
                     <span>{t.loginLine}</span>
                   </button>
                 )}
@@ -809,6 +833,49 @@
 
         const refresh = () => setRefreshKey(k => k + 1);
 
+        const handleTestLinePush = async () => {
+          const confirm = await Swal.fire({
+            title: '測試 LINE 推播',
+            html: '<p style="font-size:13px;color:#d6d3d1">系統會使用 Apps Script 指令碼屬性的 LINE_CHANNEL_ACCESS_TOKEN，將測試訊息發送給設定中的管理員 LINE 帳號。</p>',
+            icon: 'question', showCancelButton: true,
+            confirmButtonText: '發送測試訊息', cancelButtonText: '取消',
+            background: '#2b1212', color: '#fce7f3'
+          });
+          if (!confirm.isConfirmed) return;
+          try {
+            const result = await callAdminApi('testLinePushToAdmin', {});
+            if (result && result.success) {
+              Swal.fire({ icon:'success', title:'測試訊息已送交 LINE', text: result.message || '請檢查管理員 LINE 是否收到測試訊息。', footer: result.requestId ? 'LINE Request ID: ' + result.requestId : '', background:'#2b1212', color:'#fce7f3' });
+            } else {
+              Swal.fire({ icon:'error', title:'LINE 測試失敗', text: (result && result.message) || 'LINE 推播未成功。', background:'#2b1212', color:'#fce7f3' });
+            }
+          } catch (e) {
+            Swal.fire({ icon:'error', title:'LINE 測試失敗', text:e.message, background:'#2b1212', color:'#fce7f3' });
+          }
+        };
+
+        const handleManualPushOrderMessage = async (item) => {
+          const confirm = await Swal.fire({
+            title: '手動推播給客戶？',
+            html: '<div style="text-align:left;font-size:13px;color:#d6d3d1"><p>訂單：<b style="color:#fbbf24">' + item.orderId + '</b></p><p>客戶：' + (item.userName || '') + '</p><p style="margin-top:8px">將發送訂單紀錄 R 欄「手動推播訊息」的內容。若 R 欄空白，系統會自動依已發出的卡號建立訊息。</p></div>',
+            icon: 'warning', showCancelButton: true,
+            confirmButtonText: '立即推播', cancelButtonText: '取消',
+            background: '#2b1212', color: '#fce7f3'
+          });
+          if (!confirm.isConfirmed) return;
+          try {
+            const result = await callAdminApi('manualPushOrderMessage', { rowIndex: item.rowIndex });
+            if (result && result.success && result.pushed) {
+              Swal.fire({ icon:'success', title:'已送交 LINE 推播', text:result.message, background:'#2b1212', color:'#fce7f3' });
+            } else {
+              Swal.fire({ icon:'error', title:'手動推播失敗', text:(result && (result.notificationError || result.message)) || '推播未成功。', background:'#2b1212', color:'#fce7f3' });
+            }
+            refresh();
+          } catch (e) {
+            Swal.fire({ icon:'error', title:'手動推播失敗', text:e.message, background:'#2b1212', color:'#fce7f3' });
+          }
+        };
+
         const handleFulfill = async (rowIndex, orderId, userName) => {
           const r = await Swal.fire({
             title: '強制發貨',
@@ -973,7 +1040,8 @@
                   {tab.label}
                 </button>
               ))}
-              <button onClick={refresh} className="ml-auto px-3 py-1 bg-stone-700 rounded text-xs text-stone-300">🔄</button>
+              <button onClick={handleTestLinePush} className="ml-auto px-3 py-1.5 bg-blue-800 hover:bg-blue-700 border border-blue-500/50 rounded text-xs text-white font-bold">📨 測試 LINE 推播</button>
+              <button onClick={refresh} className="px-3 py-1 bg-stone-700 rounded text-xs text-stone-300">🔄</button>
             </div>
 
             {loading && !data && <div className="text-center py-10 text-wuxia-gold animate-pulse">讀取卷宗中...</div>}
@@ -1013,6 +1081,25 @@
                           </div>
                         ))
                     }
+                    <div className="border-t border-stone-700 pt-3 mt-4 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <p className="text-wuxia-gold font-bold text-sm">📨 近期已發貨訂單｜R 欄手動訊息</p>
+                        <span className="text-[10px] text-stone-500">最近 {Math.min((data.recentIssuedOrders || []).length, 20)} 筆</span>
+                      </div>
+                      {(data.recentIssuedOrders || []).length === 0
+                        ? <p className="text-center text-stone-500 py-4 text-xs">目前沒有已發貨訂單。</p>
+                        : (data.recentIssuedOrders || []).map((item, i) => (
+                            <div key={item.orderId || i} className="bg-black/30 p-3 rounded border border-stone-700 flex justify-between items-center gap-2">
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs text-wuxia-gold font-bold truncate">{item.orderId}｜{item.userName}</p>
+                                <p className="text-[11px] text-stone-400 truncate">{item.productName}｜${item.price}</p>
+                                <p className="text-[10px] text-stone-500 truncate">{item.date}｜{item.notificationStatus || '尚無推播紀錄'}{item.hasManualMessage ? '｜R欄訊息已備妥' : '｜R欄訊息會自動建立'}</p>
+                              </div>
+                              <button onClick={() => handleManualPushOrderMessage(item)} className="shrink-0 bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold">手動推播</button>
+                            </div>
+                          ))
+                      }
+                    </div>
                   </div>
                 )}
 
@@ -1367,7 +1454,7 @@
                           <p className="text-wuxia-gold text-sm font-bold">等待入帳確認中</p>
                           <p className="text-xs text-stone-500 mt-1 mb-3">若已匯款請點擊回報，系統核對後自動發卡</p>
                           <div className="flex justify-center gap-2">
-                            <button onClick={() => onReportPayment(order.orderId, order.price)} className="px-3 py-1 bg-wuxia-gold text-black text-xs font-bold rounded hover:bg-white transition">匯款回報</button>
+                            <button onClick={() => onReportPayment(order.orderId, order.orderTotal || order.price)} className="px-3 py-1 bg-wuxia-gold text-black text-xs font-bold rounded hover:bg-white transition">匯款回報</button>
                             <button onClick={() => onCancelOrder(order.orderId)} className="px-3 py-1 border border-stone-600 text-stone-400 text-xs rounded hover:bg-stone-800 transition">取消訂單</button>
                           </div>
                         </div>
@@ -1554,6 +1641,8 @@
       const App = () => {
         const [products, setProducts] = React.useState([]);
         const [user, setUser] = React.useState(null);
+        const [liffReady, setLiffReady] = React.useState(false);
+        const [liffStatus, setLiffStatus] = React.useState('正在初始化 LINE 登入…');
         const [loading, setLoading] = React.useState(true);
         const [error, setError] = React.useState(null);
         const [cart, setCart] = React.useState([]);
@@ -1603,29 +1692,101 @@
           setCartTotal(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0));
         }, [cart]);
 
-        const loginWithLiffUrl = () => {
-          const liffId = APP_CONFIG?.LIFF_ID || '';
-          window.top.location.href = LIFF_URL_BASE + liffId;
+        const applyLiffUser = async () => {
+          if (!window.liff || !window.liff.isLoggedIn()) return false;
+          let profile = null;
+          try {
+            profile = await window.liff.getProfile();
+          } catch (profileError) {
+            // 部分 LIFF 權限設定未包含 profile 時，嘗試從已授權的 ID Token 取得基本識別。
+            const decoded = window.liff.getDecodedIDToken ? window.liff.getDecodedIDToken() : null;
+            if (!decoded || !decoded.sub) throw profileError;
+            profile = {
+              userId: decoded.sub,
+              displayName: decoded.name || 'LINE 會員',
+              pictureUrl: decoded.picture || ''
+            };
+          }
+
+          const userId = profile.userId || profile.sub;
+          if (!userId) throw new Error('LINE 已登入，但無法取得會員識別資料。請確認 LIFF 已開啟 openid 權限。');
+          const userData = {
+            userId: String(userId),
+            displayName: profile.displayName || profile.name || 'LINE 會員',
+            pictureUrl: profile.pictureUrl || profile.picture || '',
+            os: (window.liff.getOS && window.liff.getOS()) || 'web'
+          };
+          setUser(userData);
+          setLiffReady(true);
+          setLiffStatus('LINE 已登入');
+          logUserToBackend(userData);
+          return true;
+        };
+
+        // 桌機外部瀏覽器必須直接呼叫 liff.login()，不能只重導回同一個 liff.line.me 網址。
+        const loginWithLiffUrl = async () => {
+          try {
+            const cfg = APP_CONFIG || await getAppConfig();
+            await ensureLiffInitialized(cfg.LIFF_ID);
+            setLiffReady(true);
+
+            if (window.liff.isLoggedIn()) {
+              await applyLiffUser();
+              return;
+            }
+
+            if (window.liff.isInClient && window.liff.isInClient()) {
+              await Swal.fire({
+                icon: 'info',
+                title: 'LINE 登入尚未完成',
+                text: '在 LINE 內開啟時，登入會由 LIFF 自動處理。請關閉此頁後，重新從 LINE 官方帳號的 LIFF 入口開啟。',
+                confirmButtonText: '知道了',
+                background: '#2b1212', color: '#fce7f3'
+              });
+              return;
+            }
+
+            setLiffStatus('正在前往 LINE 登入…');
+            // 不指定 redirectUri，使用 LIFF Console 設定的 Endpoint URL，避免路徑不符造成登入失敗。
+            window.liff.login();
+          } catch (err) {
+            console.error('LINE Login 啟動失敗：', err);
+            setLiffStatus('LINE 登入啟動失敗');
+            await Swal.fire({
+              icon: 'error',
+              title: '無法啟動 LINE 登入',
+              text: (err && err.message) ? err.message : String(err),
+              footer: '請確認 LIFF SDK 已載入、LIFF ID 正確，並確認 LINE Developers 的 Endpoint URL 與目前網站網址相符。',
+              confirmButtonText: '重新整理提示',
+              background: '#2b1212', color: '#fce7f3'
+            });
+          }
         };
 
         const initLiff = React.useCallback(async () => {
+          setLiffStatus('正在初始化 LINE 登入…');
           try {
-            if (!window.liff) throw new Error("LIFF SDK 未載入");
-            await window.liff.init({ liffId: APP_CONFIG.LIFF_ID });
+            if (!window.liff) throw new Error('LINE LIFF SDK 未載入，請確認網路或瀏覽器是否封鎖 CDN。');
+            await ensureLiffInitialized(APP_CONFIG.LIFF_ID);
+            setLiffReady(true);
+
             if (window.liff.isLoggedIn()) {
-              const profile = await window.liff.getProfile();
-              const userData = { userId: profile.userId, displayName: profile.displayName, pictureUrl: profile.pictureUrl, os: window.liff.getOS() };
-              setUser(userData);
-              logUserToBackend(userData);
+              await applyLiffUser();
             } else {
               setUser({ userId: 'test-user', displayName: '訪客', pictureUrl: '', os: 'web' });
+              if (window.liff.isInClient && window.liff.isInClient()) {
+                setLiffStatus('請重新從 LINE 開啟此服務');
+              } else {
+                setLiffStatus('尚未登入 LINE，請點選右上角「LINE 登入」');
+              }
             }
             const hasSeenGuide = localStorage.getItem('game_equation_hide_guide_v2');
             if (!hasSeenGuide) setShowGuide(true);
           } catch(err) {
             console.error('LIFF Error:', err);
-            setUser({ userId: 'test-user', displayName: '離線測試員', pictureUrl: '', os: 'web' });
-            setError('LIFF 初始化失敗');
+            setUser({ userId: 'test-user', displayName: '訪客', pictureUrl: '', os: 'web' });
+            setLiffStatus('LINE 登入初始化失敗');
+            setError('LINE 登入初始化失敗：' + (err && err.message ? err.message : err));
           }
         }, []);
 
@@ -1893,7 +2054,13 @@
               onToggleLang={toggleLang}
             />
             <AnnouncementBar />
-            <main className="container mx-auto px-4 pt-28">
+            {user && user.userId === 'test-user' && liffStatus && (
+              <div className="fixed top-[104px] left-3 right-3 z-30 max-w-3xl mx-auto rounded-lg border border-wuxia-gold/30 bg-[#2b1212]/95 px-4 py-2 text-xs text-stone-200 shadow-lg flex items-center justify-between gap-3">
+                <span>{liffStatus}</span>
+                <button onClick={loginWithLiffUrl} className="shrink-0 rounded bg-[#06C755] px-3 py-1.5 font-bold text-white hover:bg-[#05b34c]">LINE 登入</button>
+              </div>
+            )}
+            <main className={`container mx-auto px-4 ${user && user.userId === 'test-user' ? 'pt-40' : 'pt-28'}`}>
               <div className="mb-12 text-center relative">
                 <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-64 h-64 bg-wuxia-red/20 blur-[80px] rounded-full -z-10 animate-pulse"></div>
                 <h1 className="text-4xl md:text-5xl font-extrabold text-white mb-3 tracking-tight">
