@@ -397,11 +397,31 @@
         }
       });
 
+      const getCurrentLiffIdToken = () => {
+        try {
+          return (window.liff && window.liff.isLoggedIn && window.liff.isLoggedIn() && window.liff.getIDToken)
+            ? (window.liff.getIDToken() || '') : '';
+        } catch (e) { return ''; }
+      };
+
       const submitIssueReport = (data) => new Promise((resolve, reject) => {
+        const idToken = getCurrentLiffIdToken();
+        if (!idToken) return reject(new Error('LINE 登入憑證不存在，請重新登入後再送出問題。'));
         if (isGAS) {
-          google.script.run.withSuccessHandler(resolve).withFailureHandler(e => reject(new Error(e.message || e))).submitIssue(data);
+          google.script.run.withSuccessHandler(resolve).withFailureHandler(e => reject(new Error(e.message || e))).submitIssue(data, idToken);
         } else {
-          fetch(getGasUrl(), { method:'POST', redirect:'follow', headers:{"Content-Type":"text/plain;charset=utf-8"}, body: JSON.stringify({action:'submitIssue', data}) })
+          fetch(getGasUrl(), { method:'POST', redirect:'follow', headers:{"Content-Type":"text/plain;charset=utf-8"}, body: JSON.stringify({action:'submitIssue', data, idToken}) })
+            .then(r=>r.json()).then(d => { if(d.success) resolve(d); else reject(new Error(d.message)); }).catch(reject);
+        }
+      });
+
+      const updateIssueMemberMessageStatus = (rowIndex, status) => new Promise((resolve, reject) => {
+        const idToken = getCurrentLiffIdToken();
+        if (!idToken) return reject(new Error('LINE 登入憑證不存在'));
+        if (isGAS) {
+          google.script.run.withSuccessHandler(resolve).withFailureHandler(e => reject(new Error(e.message || e))).updateIssueMemberMessageStatus(rowIndex, status, idToken);
+        } else {
+          fetch(getGasUrl(), { method:'POST', redirect:'follow', headers:{"Content-Type":"text/plain;charset=utf-8"}, body: JSON.stringify({action:'updateIssueMemberMessageStatus', rowIndex, status, idToken}) })
             .then(r=>r.json()).then(d => { if(d.success) resolve(d); else reject(new Error(d.message)); }).catch(reject);
         }
       });
@@ -947,6 +967,27 @@
           }
         };
 
+        const handleRetryFulfillmentIssue = async (item) => {
+          const confirm = await Swal.fire({
+            title: '重新檢查庫存並發貨？',
+            html: '<div style="text-align:left;font-size:13px;color:#d6d3d1"><p>訂單：<b style="color:#fbbf24">' + item.orderId + '</b></p><p>商品：' + (item.products || '') + '</p><p style="margin-top:8px">請先確認已補足商品卡庫存。系統會重新檢查整筆訂單，庫存不足時不會扣除任何卡號。</p></div>',
+            icon:'question', showCancelButton:true, confirmButtonText:'重新檢查並發貨', cancelButtonText:'取消',
+            background:'#2b1212', color:'#fce7f3'
+          });
+          if (!confirm.isConfirmed) return;
+          try {
+            const result = await callAdminApi('retryFulfillmentIssue', { rowIndex:item.rowIndex });
+            if (result && result.success) {
+              Swal.fire({ icon:result.pushed ? 'success' : 'info', title:'發貨處理完成', text:result.message, background:'#2b1212', color:'#fce7f3' });
+            } else {
+              Swal.fire({ icon:'warning', title:'仍無法發貨', text:(result && result.message) || '請檢查商品庫存。', background:'#2b1212', color:'#fce7f3' });
+            }
+            refresh();
+          } catch(e) {
+            Swal.fire({ icon:'error', title:'發貨處理失敗', text:e.message, background:'#2b1212', color:'#fce7f3' });
+          }
+        };
+
         const handleClearExpired = async () => {
           const r = await Swal.fire({ title:'清除逾期訂單？', html:'<p style="color:#a8a29e;font-size:13px">超過30分鐘未付款的待處理訂單將標記為已取消。</p>', icon:'warning', showCancelButton:true, confirmButtonText:'確認清除', cancelButtonText:'取消', background:'#2b1212', color:'#fce7f3' });
           if (!r.isConfirmed) return;
@@ -1023,6 +1064,7 @@
 
         const TABS = [
           { id:'orders',    label:'📜 訂單'     },
+          { id:'fulfillment', label:'🚚 發貨處理' },
           { id:'inventory', label:'📦 庫存'     },
           { id:'products',  label:'🏷️ 商品'    },
           { id:'blacklist', label:'🛑 黑名單'   },
@@ -1100,6 +1142,33 @@
                           ))
                       }
                     </div>
+                  </div>
+                )}
+
+                {/* 發貨處理：付款已核對但因庫存或資料異常而未完成的訂單 */}
+                {activeTab === 'fulfillment' && (
+                  <div className="space-y-3">
+                    <div className="bg-amber-900/20 border border-amber-700/50 rounded p-3 text-xs text-amber-200">
+                      這裡會列出已觸發發貨、但因卡庫存不足、卡號空白／重複或資料異常而未完成的訂單。若原因是庫存不足，請先到「庫存」補足對應商品卡號，再按「重新檢查並發貨」。已付款訂單不會被 30 分鐘逾期清理取消。
+                    </div>
+                    {(data.fulfillmentIssues || []).length === 0 ? (
+                      <p className="text-center text-stone-500 py-8">目前沒有待處理的發貨問題。</p>
+                    ) : (data.fulfillmentIssues || []).map((item, i) => (
+                      <div key={item.caseId || item.orderId || i} className="bg-black/30 border border-red-800/60 rounded p-3 space-y-2">
+                        <div className="flex justify-between items-start gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm text-wuxia-gold font-bold">{item.orderId}｜{item.userName || '會員'}</p>
+                            <p className="text-[11px] text-stone-400">{item.products}｜訂單金額 ${item.orderTotal}</p>
+                            <p className="text-[10px] text-stone-500">案件：{item.caseId}｜發生：{item.date}｜重試 {item.retryCount} 次</p>
+                          </div>
+                          <span className="text-[10px] px-2 py-1 rounded border border-red-700 text-red-300 bg-red-900/30 shrink-0">{item.issueType}</span>
+                        </div>
+                        <p className="text-xs text-red-300 whitespace-pre-wrap break-words bg-red-950/20 rounded p-2">{item.reason}</p>
+                        <div className="flex justify-end">
+                          <button onClick={() => handleRetryFulfillmentIssue(item)} className="bg-green-700 hover:bg-green-600 text-white px-3 py-2 rounded text-xs font-bold">🔄 重新檢查並發貨</button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
 
@@ -1317,6 +1386,8 @@
                           </div>
                           <p className="text-xs text-stone-400 mb-1">用戶：{selectedIssue.userName} | 商品：{selectedIssue.productName}</p>
                           <p className="text-sm text-stone-200 bg-black/30 p-3 rounded mt-2">{selectedIssue.description}</p>
+                          {selectedIssue.notificationStatus && <p className="text-[10px] text-stone-500 mt-2">管理員 LINE 通知：{selectedIssue.notificationStatus}</p>}
+                          {selectedIssue.memberLineStatus && <p className="text-[10px] text-stone-500">會員聊天室訊息：{selectedIssue.memberLineStatus}</p>}
                           {selectedIssue.reply && (
                             <div className="mt-3 p-3 bg-wuxia-gold/10 border border-wuxia-gold/30 rounded">
                               <p className="text-[10px] text-wuxia-gold mb-1">管理員回覆：</p>
@@ -1436,7 +1507,7 @@
                         <div>
                           <h4 className="text-white font-bold">{order.productName}</h4>
                           <div className="flex gap-2 items-center mt-1">
-                            <p className="text-xs text-stone-500">{orderDate.toLocaleString()}</p>
+                            <p className="text-xs text-stone-500">{orderDate.toLocaleString('zh-TW', { year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false })}</p>
                             {isPending && !isExpired && <span className="text-[10px] bg-yellow-900/50 text-yellow-500 border border-yellow-700 px-1 rounded animate-pulse">待處理</span>}
                             {order.status === '已發貨' && !order.isArchived && <span className="text-[10px] bg-green-900/50 text-green-500 border border-green-700 px-1 rounded">已完成</span>}
                             {order.isArchived && <span className="text-[10px] bg-blue-900/50 text-blue-400 border border-blue-700 px-1 rounded">✓ 已儲值</span>}
@@ -1451,8 +1522,8 @@
                       {isPending && !isExpired && (
                         <div className="text-center py-4 bg-stone-800/30 rounded border border-dashed border-stone-700 mt-2">
                           <div className="flex justify-center mb-2"><CountdownTimer targetDate={expiryDate} onExpire={() => setOrders([...orders])} /></div>
-                          <p className="text-wuxia-gold text-sm font-bold">等待入帳確認中</p>
-                          <p className="text-xs text-stone-500 mt-1 mb-3">若已匯款請點擊回報，系統核對後自動發卡</p>
+                          <p className="text-wuxia-gold text-sm font-bold">{order.paymentConfirmed ? '款項已確認，正在處理發貨' : '等待入帳確認中'}</p>
+                          <p className="text-xs text-stone-500 mt-1 mb-3">{order.paymentConfirmed ? '系統已收到款項；若商品暫時缺貨，補足庫存後管理員會重新處理發卡。' : '若已匯款請點擊回報，系統核對後自動發卡'}</p>
                           <div className="flex justify-center gap-2">
                             <button onClick={() => onReportPayment(order.orderId, order.orderTotal || order.price)} className="px-3 py-1 bg-wuxia-gold text-black text-xs font-bold rounded hover:bg-white transition">匯款回報</button>
                             <button onClick={() => onCancelOrder(order.orderId)} className="px-3 py-1 border border-stone-600 text-stone-400 text-xs rounded hover:bg-stone-800 transition">取消訂單</button>
@@ -1529,13 +1600,58 @@
 
         React.useEffect(() => { if (isOpen && user) loadIssues(); }, [isOpen, user, loadIssues]);
 
+        const sendIssueAsMemberToOfficialAccount = async (formData) => {
+          try {
+            if (!window.liff || !window.liff.isInClient || !window.liff.isInClient()) {
+              return { sent:false, status:'未從 LINE 官方帳號聊天室內開啟 LIFF；已改由系統通知管理員' };
+            }
+            if (!window.liff.isApiAvailable || !window.liff.isApiAvailable('sendMessages')) {
+              return { sent:false, status:'LIFF sendMessages 不可用，請確認已開啟 chat_message.write 權限' };
+            }
+            const context = window.liff.getContext ? window.liff.getContext() : null;
+            if (!context || context.type !== 'utou') {
+              return { sent:false, status:'目前不是一對一聊天室；請從遊戲方程式 LINE 官方帳號聊天視窗開啟 LIFF' };
+            }
+            const message = [
+              '📮 會員問題回報',
+              '━━━━━━━━━━━━━━━',
+              `👤 會員：${formData.displayName || 'LINE 會員'}`,
+              `🏷️ 問題類型：${formData.type || '其他'}`,
+              `📦 相關商品：${formData.productName || '無'}`,
+              '',
+              '📝 問題內容：',
+              formData.description || '',
+              '━━━━━━━━━━━━━━━',
+              '此訊息由會員透過 LINE LIFF 發送。'
+            ].join('\n');
+            await window.liff.sendMessages([{ type:'text', text:message }]);
+            return { sent:true, status:'已由會員 LINE 帳號傳送至目前的官方帳號一對一聊天室' };
+          } catch (e) {
+            return { sent:false, status:'會員聊天室發送失敗：' + String(e && e.message ? e.message : e).slice(0, 220) };
+          }
+        };
+
         const handleSubmit = async () => {
           if (!user || user.userId === 'test-user') return Swal.fire({ icon:'warning', title:'請先登入', confirmButtonText:'登入' }).then(r => { if(r.isConfirmed) onLogin(); });
           if (!desc.trim()) return Swal.fire({ icon:'warning', title:'請填寫描述' });
           setSubmitting(true);
           try {
-            await submitIssueReport({ userId: user.userId, displayName: user.displayName, type, description: desc, productName: relatedProduct });
-            Swal.fire({ toast:true, position:'top-end', icon:'success', title:'回報已送出', timer:2000, showConfirmButton:false, background:'#2b1212', color:'#fff' });
+            const formData = { userId: user.userId, displayName: user.displayName, type, description: desc, productName: relatedProduct };
+            const submitResult = await submitIssueReport(formData);
+            // 只有從 LINE 官方帳號的一對一聊天 LIFF 入口開啟，才可使用 sendMessages 代表會員發話。
+            // 外部桌機瀏覽器不能代表會員發話；後端仍會透過 Messaging API 通知管理員。
+            const memberSendResult = await sendIssueAsMemberToOfficialAccount(formData);
+            if (submitResult && submitResult.issueRow) {
+              try { await updateIssueMemberMessageStatus(submitResult.issueRow, memberSendResult.status); }
+              catch (statusError) { console.warn('會員 LIFF 發送狀態記錄失敗：', statusError); }
+            }
+            if (memberSendResult.sent && submitResult && submitResult.notificationSent) {
+              Swal.fire({ toast:true, position:'top-end', icon:'success', title:'回報已送出，會員訊息及管理員通知均已送達', timer:2800, showConfirmButton:false, background:'#2b1212', color:'#fff' });
+            } else if (submitResult && submitResult.notificationSent) {
+              Swal.fire({ icon:'success', title:'問題回報已送出', text:'管理員 LINE 已收到通知。會員聊天室發送狀態：' + memberSendResult.status, background:'#2b1212', color:'#fce7f3' });
+            } else {
+              Swal.fire({ icon:'warning', title:'問題已保存，但管理員 LINE 通知失敗', text:(submitResult && submitResult.notificationMessage) || '管理員仍可在後台問題回報中查看。會員聊天室發送狀態：' + memberSendResult.status, background:'#2b1212', color:'#fce7f3' });
+            }
             setDesc(''); setRelatedProduct(''); setShowForm(false);
             loadIssues();
           } catch(e) {
@@ -1616,6 +1732,8 @@
                                 <span className="text-[10px] text-stone-600 shrink-0">{issue.date}</span>
                               </div>
                               <p className="text-sm text-stone-300 bg-black/20 p-2 rounded">{issue.description}</p>
+                              {issue.notificationStatus && <p className="text-[10px] text-stone-500">管理員通知：{issue.notificationStatus}</p>}
+                              {issue.memberLineStatus && <p className="text-[10px] text-stone-500">會員聊天室訊息：{issue.memberLineStatus}</p>}
                               {issue.reply && (
                                 <div className="mt-2 p-3 bg-wuxia-gold/10 border border-wuxia-gold/30 rounded">
                                   <p className="text-[10px] text-wuxia-gold mb-1 font-bold">🛡️ 客服回覆</p>
